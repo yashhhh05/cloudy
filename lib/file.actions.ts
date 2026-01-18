@@ -158,14 +158,28 @@ export const renameFile = async ({fileId, name,extension, path}: RenameFileProps
     const {databases} = await createAdminClient();
 
     try{
+        const currentUser = await getCurrentUserData();
+        if(!currentUser) throw new Error("Unauthorized");
+
         const newName = `${name}.${extension}`;
+
+        const file = await databases.getDocument(
+            appwriteConfig.databaseId,
+            appwriteConfig.filesCollectionId,
+            fileId
+        );
+
+        if(file.owner !== currentUser.$id && file.owner.$id !== currentUser.$id) {
+            throw new Error("Unauthorized: Only owners can rename files");
+        }
+
         const updatedFile = await databases.updateDocument( //updating metadata stored in db not actual file in storage
             appwriteConfig.databaseId,
             appwriteConfig.filesCollectionId,
             fileId,
             {
                 name: newName,
-                url: constructFileUrl(fileId),
+                url: constructFileUrl(file.bucketFileId),
             }
         );
 
@@ -195,11 +209,10 @@ export const updateFileUsers = async ({fileId, emails, path, }: {fileId: string,
         );
 
         // Check if user is authorized (Owner or Co-Owner)
-        const isOwner = file.owner === currentUser.$id;
-        const isSharedUser = file.users.includes(currentUser.email);
+        const isOwner = file.owner === currentUser.$id || (file.owner && file.owner.$id === currentUser.$id);
 
-        if(!isOwner && !isSharedUser) {
-            throw new Error("Unauthorized to share this file");
+        if(!isOwner) {
+            throw new Error("Unauthorized: Only owners can manage shared users");
         }
 
         // Fetch owner details to protect them
@@ -248,23 +261,47 @@ export const deleteFile = async ({fileId, bucketFileId, path}: {fileId: string, 
             fileId
         );
 
-        const isOwner = file.owner === currentUser.$id;
-        const isSharedUser = file.users.includes( currentUser.email);
+        const isOwner = file.owner === currentUser.$id || (file.owner && file.owner.$id === currentUser.$id);
+        const isSharedUser = file.users.includes(currentUser.email);
+
+        console.log("Delete Action - Details:", {
+            fileId,
+            currentUserId: currentUser.$id,
+            currentUserEmail: currentUser.email,
+            fileOwner: file.owner,
+            fileUsers: file.users,
+            isOwner,
+            isSharedUser
+        });
 
         if(!isOwner && !isSharedUser) {
             throw new Error("Unauthorized to delete this file");
         }
 
-        const deletedFile = await databases.deleteDocument(
-            appwriteConfig.databaseId, 
-            appwriteConfig.filesCollectionId, 
-            fileId,
-        );
-
-        if(deletedFile){
-            await storage.deleteFile(
-                appwriteConfig.bucketId,
-                bucketFileId
+        if(isOwner){
+            const deletedFile = await databases.deleteDocument(
+                appwriteConfig.databaseId, 
+                appwriteConfig.filesCollectionId, 
+                fileId,
+            );
+    
+            if(deletedFile){
+                await storage.deleteFile(
+                    appwriteConfig.bucketId,
+                    bucketFileId
+                );
+            }
+        } else if(isSharedUser){
+            // If not owner but shared user, just remove from shared list
+            const updatedUsers = file.users.filter((email: string) => email !== currentUser.email);
+            
+            await databases.updateDocument(
+                appwriteConfig.databaseId,
+                appwriteConfig.filesCollectionId,
+                fileId,
+                {
+                    users: updatedUsers
+                }
             );
         }
 
@@ -287,7 +324,10 @@ export const getTotalSpaceUsed = async () => {
       const files = await databases.listDocuments(
         appwriteConfig.databaseId,
         appwriteConfig.filesCollectionId,
-        [Query.equal("owner", [currentUser.$id])],
+        [Query.or([
+            Query.equal("owner", [currentUser.$id]),
+            Query.contains("users", [currentUser.email])
+        ])],
       );
   
       const totalSpace = {
